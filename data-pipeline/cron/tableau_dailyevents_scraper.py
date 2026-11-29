@@ -217,9 +217,11 @@ def load_to_postgres(df, load_skips=None):
         load_skips (Counter): Optional counts by building, room and rejection reason.
 
     Returns:
-        dict | bool: Inserted and unloadable event counts, or False when the
-            database insert itself failed. An empty validated snapshot is
-            success with zero inserted events so stale events are cleared.
+        dict: Inserted and unloadable event counts. An empty validated snapshot
+            clears stale events and returns zero inserted events.
+
+    Raises:
+        RuntimeError: The database did not confirm the snapshot replacement.
     """
     supabase = get_supabase_client()
 
@@ -280,31 +282,16 @@ def load_to_postgres(df, load_skips=None):
     if unloadable_events:
         print(f"Skipped {unloadable_events} invalid events")
 
-    try:
-        supabase.table('daily_events').delete().gte('id', 0).execute()
-        print("Cleared existing events")
-    except Exception as e:
-        print(f"Error clearing existing events: {str(e)}")
-        raise
+    inserted_events = len(events_to_insert)
+    replacement = supabase.rpc("update_daily_events", {"events_data": events_to_insert}).execute()
+    if replacement.data != f"SUCCESS:{inserted_events}":
+        raise RuntimeError(f"Supabase did not confirm the daily event replacement: {replacement.data!r}")
 
-    # Insert events in batches
-    if events_to_insert:
-        try:
-            supabase.table('daily_events').insert(events_to_insert).execute()
-            print(f"Successfully inserted {len(events_to_insert)} events")
-            return {
-                "inserted_events": len(events_to_insert),
-                "unloadable_events": unloadable_events,
-            }
-        except Exception as e:
-            print(f"Error inserting events: {str(e)}")
-            return False
-    else:
-        print("No valid events to insert; cleared snapshot remains empty")
-        return {
-            "inserted_events": 0,
-            "unloadable_events": unloadable_events,
-        }
+    print(f"Replaced the daily events snapshot with {inserted_events} events")
+    return {
+        "inserted_events": inserted_events,
+        "unloadable_events": unloadable_events,
+    }
 
 def main():
     events = None
@@ -318,8 +305,6 @@ def main():
         status = "**Failed stage:** Load daily events into Supabase."
         print("Step 2: Load data to PostgreSQL")
         load_counts = load_to_postgres(events, load_skips)
-        if load_counts is False:
-            raise RuntimeError("Failed Step 2: Error inserting events")
 
         status = "**Supabase load complete. Failed stage:** Refresh room availability cache."
         print("Step 3: Refresh Room Availability Cache")
