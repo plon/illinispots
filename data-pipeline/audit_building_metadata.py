@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 from typing import Any, Dict, List
 
+from job_summary import write_building_exclusions
 
 DATA_DIR = Path(__file__).parent / "data"
 ENRICHED_FILE = DATA_DIR / "buildings_enriched.json"
@@ -93,27 +93,6 @@ def describe_issue(issue: Dict[str, Any]) -> str:
     return "; ".join(details)
 
 
-def write_github_summary(issues: List[Dict[str, Any]]) -> None:
-    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
-    if not summary_path:
-        return
-
-    with open(summary_path, "a") as summary:
-        summary.write("\n## Building metadata audit\n\n")
-        if not issues:
-            summary.write("✅ All loaded buildings have hours and coordinates.\n")
-            return
-
-        summary.write(
-            f"⚠️ {len(issues)} building(s) were excluded from the database load "
-            "because metadata is incomplete.\n\n"
-        )
-        summary.write("| Building | Issue |\n| --- | --- |\n")
-        for issue in issues:
-            building_name = issue["building"].replace("|", "\\|")
-            summary.write(f"| `{building_name}` | {describe_issue(issue)} |\n")
-
-
 def emit_github_warnings(issues: List[Dict[str, Any]]) -> None:
     for issue in issues:
         message = f"{issue['building']} excluded: {describe_issue(issue)}"
@@ -146,7 +125,14 @@ def main() -> None:
         print("\nBuilding metadata audit passed: all buildings are loadable.")
 
     emit_github_warnings(issues)
-    write_github_summary(issues)
+    write_building_exclusions(
+        "course-audit",
+        "Building metadata audit",
+        [
+            (issue["building"], describe_issue(issue), building_data["buildings"][issue["building"]])
+            for issue in issues
+        ],
+    )
 
 
 if __name__ == "__main__":

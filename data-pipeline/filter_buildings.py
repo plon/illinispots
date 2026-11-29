@@ -2,6 +2,8 @@ from pathlib import Path
 import json
 from typing import Dict, Any
 
+from job_summary import write_building_exclusions
+
 
 class BuildingDataFilter:
     def __init__(self):
@@ -35,18 +37,23 @@ class BuildingDataFilter:
 
     def filter_buildings(self, data: Dict[str, Any]) -> Dict[str, Any]:
         filtered_data = {"last_updated": data["last_updated"], "buildings": {}}
+        exclusions = []
 
         for building, building_data in data["buildings"].items():
-            print(
-                f"Building: {building}, Number of rooms: {len(building_data['rooms'])}"
-            )
-            if (
-                len(building_data["rooms"]) >= self.min_rooms
-                and building not in self.excluded_buildings
-            ):
+            room_count = len(building_data["rooms"])
+            print(f"Building: {building}, Number of rooms: {room_count}")
+            reasons = []
+            if building in self.excluded_buildings:
+                reasons.append("On the building exclusion list")
+            if room_count < self.min_rooms:
+                reasons.append(f"Below the {self.min_rooms}-room minimum (found {room_count})")
+            if reasons:
+                exclusions.append((building, ". ".join(reasons), building_data))
+            else:
                 filtered_data["buildings"][building] = building_data
                 print(f"Added {building} to filtered data")
 
+        write_building_exclusions("course-filter", "Building filter exclusions", exclusions)
         return filtered_data
 
     def process(self) -> None:

@@ -5,6 +5,7 @@ from typing import List, Dict, Set
 from datetime import datetime
 import os
 from dotenv import load_dotenv, find_dotenv
+from job_summary import markdown_table, write_summary
 from sentry_monitor import emit_gauges
 
 load_dotenv(find_dotenv(".env.local"))
@@ -377,11 +378,11 @@ def main():
         room_ids = bulk_insert("rooms", rooms, upsert=True)
         print(f"Processed {len(room_ids)} rooms from current data (upserted)")
 
-        schedule_ids = bulk_insert("class_schedule", schedules)
-        print(f"Inserted {len(schedule_ids)} schedules")
+        bulk_insert("class_schedule", schedules)
 
         print("\nPerforming final database verification...")
         database_counts = verify_database_contents(buildings, rooms, schedules)
+        schedule_count = database_counts["class_schedule_rows"]
 
         db_terms_count = (
             supabase.table("academic_terms").select("*", count="exact").execute()
@@ -396,14 +397,28 @@ def main():
         print(f"Academic terms inserted and verified: {len(academic_terms_ids)}")
         print(f"Buildings from current data processed (upserted): {len(building_ids)}")
         print(f"Rooms from current data processed (upserted): {len(room_ids)}")
-        print(f"Class schedules inserted and verified: {len(schedule_ids)}")
+        print(f"Class schedules inserted and verified: {schedule_count}")
         print(
             "\nAll data has been successfully processed and relevant tables verified!"
         )
 
+        load_report = "\n### Supabase load verified\n\n" + markdown_table(
+            ("Metric", "Count"),
+            (
+                ("Buildings upserted", len(building_ids)),
+                ("Rooms upserted", len(room_ids)),
+                ("Class schedules inserted", schedule_count),
+                ("Academic terms inserted", len(academic_terms_ids)),
+            ),
+        )
         print("\nRefreshing room availability cache...")
-        supabase.rpc("refresh_room_availability_cache", {}).execute()
+        try:
+            supabase.rpc("refresh_room_availability_cache", {}).execute()
+        except Exception:
+            write_summary("course-load", load_report + "\nAvailability cache refresh failed.\n")
+            raise
         print("Room availability cache refreshed successfully")
+        write_summary("course-load", load_report + "\nAvailability cache refreshed.\n")
 
         emit_gauges(
             {
