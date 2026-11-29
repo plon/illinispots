@@ -44,7 +44,7 @@ class CourseExplorerPublishTest(unittest.TestCase):
 
             def rpc(name, arguments):
                 if name == "publish_course_explorer_snapshot":
-                    self.assertEqual(insert.call_count, 5)
+                    self.assertEqual(insert.return_value.execute.call_count, 5)
                 return Mock(execute=Mock(return_value=Mock(data=counts)))
 
             supabase.rpc.side_effect = rpc
