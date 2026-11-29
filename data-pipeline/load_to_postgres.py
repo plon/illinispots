@@ -378,11 +378,11 @@ def main():
         room_ids = bulk_insert("rooms", rooms, upsert=True)
         print(f"Processed {len(room_ids)} rooms from current data (upserted)")
 
-        schedule_ids = bulk_insert("class_schedule", schedules)
-        print(f"Inserted {len(schedule_ids)} schedules")
+        bulk_insert("class_schedule", schedules)
 
         print("\nPerforming final database verification...")
         database_counts = verify_database_contents(buildings, rooms, schedules)
+        schedule_count = database_counts["class_schedule_rows"]
 
         db_terms_count = (
             supabase.table("academic_terms").select("*", count="exact").execute()
@@ -397,7 +397,7 @@ def main():
         print(f"Academic terms inserted and verified: {len(academic_terms_ids)}")
         print(f"Buildings from current data processed (upserted): {len(building_ids)}")
         print(f"Rooms from current data processed (upserted): {len(room_ids)}")
-        print(f"Class schedules inserted and verified: {len(schedule_ids)}")
+        print(f"Class schedules inserted and verified: {schedule_count}")
         print(
             "\nAll data has been successfully processed and relevant tables verified!"
         )
@@ -407,7 +407,7 @@ def main():
             (
                 ("Buildings upserted", len(building_ids)),
                 ("Rooms upserted", len(room_ids)),
-                ("Class schedules inserted", len(schedule_ids)),
+                ("Class schedules inserted", schedule_count),
                 ("Academic terms inserted", len(academic_terms_ids)),
             ),
         )

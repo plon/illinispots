@@ -76,6 +76,7 @@ jobs:
 
       - name: Publish Tableau summary
         if: ${{ always() }}
+        working-directory: ${{ github.workspace }}
         env:
           JOB_STATUS: ${{ job.status }}
         run: |

@@ -148,6 +148,7 @@ jobs:
 
       - name: Publish Course Explorer summary
         if: ${{ always() }}
+        working-directory: ${{ github.workspace }}
         env:
           JOB_STATUS: ${{ job.status }}
         run: |

@@ -315,10 +315,17 @@ def scrape_sections(
     return sections
 
 
-def write_scrape_summary(skipped: Counter[tuple[str, str, str]]) -> None:
+def write_scrape_summary(
+    skipped: Counter[tuple[str, str, str]], subjects_from_checkpoint: int = 0
+) -> None:
     markdown = "\n### Course Explorer scrape exclusions\n\n"
+    if subjects_from_checkpoint:
+        markdown += (
+            f"This invocation reused {subjects_from_checkpoint} subject(s) from a checkpoint. "
+            "Counts cover only subjects scraped in this invocation.\n\n"
+        )
     if not skipped:
-        write_summary("course-scrape", markdown + "No meetings or section rows skipped.\n")
+        write_summary("course-scrape", markdown + "No meeting or section skips recorded.\n")
         return
 
     totals = Counter()
@@ -676,101 +683,104 @@ def scrape_all_data(year: Optional[int] = None,
     
     total_courses = sum(len(s.courses) for s in final_subjects)
     total_sections = sum(sum(len(c.sections) for c in s.courses) for s in final_subjects)
-    skipped_count = len([s for s in subjects if s.code in completed_subjects])
+    subjects_from_checkpoint = sum(subject.code in completed_subjects for subject in subjects)
     skipped_meetings: Counter[tuple[str, str, str]] = Counter()
 
-    for i, subject in enumerate(subjects, 1):
-        # Check for shutdown request
-        if _shutdown_requested:
-            print("\nShutdown requested, saving progress...")
-            break
-            
-        # Skip already completed subjects
-        if subject.code in completed_subjects:
-            if verbose:
-                print(f"Skipping subject {i}/{total_subjects}: {subject.code} (already completed)")
-            continue
-            
-        subject_start = datetime.now()
-        print(f"Processing subject {i}/{total_subjects}: {subject.code}")
-
-        try:
-            r = fetch(f"https://courses.illinois.edu/schedule/{year}/{term}/{subject.code}")
-            r.raise_for_status()
-        except Exception as e:
-            msg = f"  Failed to fetch subject page for {subject.code}: {e}"
-            if skip_errors:
-                print(msg)
-                continue
-            else:
-                raise
-
-        courses = scrape_courses(r.text)
-
-        if verbose:
-            print(f"  Found {len(courses)} courses in {subject.code}")
-
-        failed_courses = 0
-        for j, course in enumerate(courses, 1):
+    try:
+        for i, subject in enumerate(subjects, 1):
             # Check for shutdown request
             if _shutdown_requested:
-                print("\n  Shutdown requested mid-subject, will retry this subject next run...")
-                failed_courses = len(courses)  # Force subject to not be marked complete
+                print("\nShutdown requested, saving progress...")
                 break
-                
-            course_start = datetime.now()
-            course_number = course.number.split()[1]
-            course_url = f"https://courses.illinois.edu/schedule/{year}/{term}/{subject.code}/{course_number}"
 
-            if verbose:
-                print(f"    Processing course {j}/{len(courses)}: {course.number}")
+            # Skip already completed subjects
+            if subject.code in completed_subjects:
+                if verbose:
+                    print(f"Skipping subject {i}/{total_subjects}: {subject.code} (already completed)")
+                continue
+
+            subject_start = datetime.now()
+            print(f"Processing subject {i}/{total_subjects}: {subject.code}")
 
             try:
-                course_response = fetch(course_url)
-                course_response.raise_for_status()
+                r = fetch(f"https://courses.illinois.edu/schedule/{year}/{term}/{subject.code}")
+                r.raise_for_status()
             except Exception as e:
-                msg = f"    Skipping course {course.number}: {e}"
+                msg = f"  Failed to fetch subject page for {subject.code}: {e}"
                 if skip_errors:
                     print(msg)
-                    failed_courses += 1
                     continue
                 else:
                     raise
 
-            sections = scrape_sections(
-                course_response.text, course=course.number, skipped=skipped_meetings
-            )
+            courses = scrape_courses(r.text)
 
-            if len(sections) > 0:
-                course.sections = sections
-                subject.courses.append(course)
-                total_sections += len(sections)
+            if verbose:
+                print(f"  Found {len(courses)} courses in {subject.code}")
+
+            failed_courses = 0
+            for j, course in enumerate(courses, 1):
+                # Check for shutdown request
+                if _shutdown_requested:
+                    print("\n  Shutdown requested mid-subject, will retry this subject next run...")
+                    failed_courses = len(courses)  # Force subject to not be marked complete
+                    break
+
+                course_start = datetime.now()
+                course_number = course.number.split()[1]
+                course_url = f"https://courses.illinois.edu/schedule/{year}/{term}/{subject.code}/{course_number}"
 
                 if verbose:
-                    course_duration = datetime.now() - course_start
-                    print(f"      Found {len(sections)} sections ({course_duration.total_seconds():.1f}s)")
+                    print(f"    Processing course {j}/{len(courses)}: {course.number}")
 
-        total_courses += len(subject.courses)
-        
-        # Only mark subject as complete if no courses failed
-        if failed_courses > 0:
-            print(f"  WARNING: {subject.code} had {failed_courses}/{len(courses)} failed courses, NOT marking as complete")
-            continue
-        
-        # Save progress after each subject
-        if subject.courses:
-            final_subjects.append(subject)
-        completed_subjects[subject.code] = {
-            "name": subject.name,
-            "courses": [asdict(c) for c in subject.courses]
-        }
-        save_progress(year, term, completed_subjects)
-        
-        if verbose:
-            subject_duration = datetime.now() - subject_start
-            print(f"  Completed {subject.code} in {subject_duration.total_seconds():.1f}s")
-            print(f"  Running totals: {total_courses} courses, {total_sections} sections")
-            print()
+                try:
+                    course_response = fetch(course_url)
+                    course_response.raise_for_status()
+                except Exception as e:
+                    msg = f"    Skipping course {course.number}: {e}"
+                    if skip_errors:
+                        print(msg)
+                        failed_courses += 1
+                        continue
+                    else:
+                        raise
+
+                sections = scrape_sections(
+                    course_response.text, course=course.number, skipped=skipped_meetings
+                )
+
+                if len(sections) > 0:
+                    course.sections = sections
+                    subject.courses.append(course)
+                    total_sections += len(sections)
+
+                    if verbose:
+                        course_duration = datetime.now() - course_start
+                        print(f"      Found {len(sections)} sections ({course_duration.total_seconds():.1f}s)")
+
+            total_courses += len(subject.courses)
+
+            # Only mark subject as complete if no courses failed
+            if failed_courses > 0:
+                print(f"  WARNING: {subject.code} had {failed_courses}/{len(courses)} failed courses, NOT marking as complete")
+                continue
+
+            # Save progress after each subject
+            if subject.courses:
+                final_subjects.append(subject)
+            completed_subjects[subject.code] = {
+                "name": subject.name,
+                "courses": [asdict(c) for c in subject.courses]
+            }
+            save_progress(year, term, completed_subjects)
+
+            if verbose:
+                subject_duration = datetime.now() - subject_start
+                print(f"  Completed {subject.code} in {subject_duration.total_seconds():.1f}s")
+                print(f"  Running totals: {total_courses} courses, {total_sections} sections")
+                print()
+    finally:
+        write_scrape_summary(skipped_meetings, subjects_from_checkpoint)
 
     subjects = [subject for subject in final_subjects if len(subject.courses) > 0]
     parsed_section_count = sum(
@@ -778,7 +788,6 @@ def scrape_all_data(year: Optional[int] = None,
         for subject in subjects
         for course in subject.courses
     )
-    write_scrape_summary(skipped_meetings)
     if parsed_section_count == 0:
         raise RuntimeError(
             "Course Explorer scrape produced no sections; refusing to replace data"

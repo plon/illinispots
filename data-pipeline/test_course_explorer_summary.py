@@ -3,11 +3,11 @@ import unittest
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import audit_building_metadata as audit
+import one_shot_scraper as scraper
 from filter_buildings import BuildingDataFilter
-from one_shot_scraper import scrape_sections, write_scrape_summary
 
 
 class CourseExplorerSummaryTest(unittest.TestCase):
@@ -61,11 +61,44 @@ class CourseExplorerSummaryTest(unittest.TestCase):
             )
         html = '<table id="schedule-course-table"><tbody>' + "".join(rows) + "</tbody></table>"
         skips = Counter()
-        sections = scrape_sections(html, course="CHEM 101", skipped=skips)
+        sections = scraper.scrape_sections(html, course="CHEM 101", skipped=skips)
         self.assertEqual([section.location.room for section in sections], ["103"])
         with TemporaryDirectory() as directory, patch.dict("os.environ", {"PIPELINE_SUMMARY_DIR": directory}):
-            write_scrape_summary(skips)
+            scraper.write_scrape_summary(skips)
             summary = (Path(directory) / "course-scrape.md").read_text()
         self.assertIn("| Arranged meeting | 1 |", summary)
         self.assertIn("| Location pending | 1 |", summary)
+        self.assertIn("| CHEM 101 | 102 Test Hall | Invalid meeting time | 1 |", summary)
+
+    def test_resumed_scrape_preserves_current_skip_counts_on_fail_fast(self):
+        response = Mock(text="fixture")
+
+        def parse_first_course(html, *, course, skipped):
+            skipped[("Invalid meeting time", course, "102 Test Hall")] += 1
+            return []
+
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"PIPELINE_SUMMARY_DIR": directory}),
+            patch.object(scraper, "resolve_active_schedule", return_value=(2026, "fall")),
+            patch.object(scraper, "load_progress", return_value={
+                "completed_subjects": {"MATH": {"courses": []}},
+            }),
+            patch.object(scraper, "scrape_subjects", return_value=[
+                scraper.Subject("MATH", "Math"), scraper.Subject("CHEM", "Chemistry"),
+            ]),
+            patch.object(scraper, "scrape_courses", return_value=[
+                scraper.Course("CHEM 101", "First course"),
+                scraper.Course("CHEM 102", "Second course"),
+            ]),
+            patch.object(scraper, "scrape_sections", side_effect=parse_first_course),
+            patch.object(scraper.requests, "get", side_effect=[
+                response, response, response, RuntimeError("course fetch failed"),
+            ]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "course fetch failed"):
+                scraper.scrape_all_data(skip_errors=False, proxy_retries=1)
+            summary = (Path(directory) / "course-scrape.md").read_text()
+
+        self.assertIn("Counts cover only subjects scraped in this invocation.", summary)
         self.assertIn("| CHEM 101 | 102 Test Hall | Invalid meeting time | 1 |", summary)
