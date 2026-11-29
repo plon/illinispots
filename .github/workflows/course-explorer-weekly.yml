@@ -45,6 +45,7 @@ jobs:
       SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
       APP_ENV: production
       PYTHONUNBUFFERED: "1"
+      PIPELINE_SUMMARY_DIR: ${{ github.workspace }}/.pipeline-summary
 
     steps:
       - name: Check out repository
@@ -144,6 +145,19 @@ jobs:
           --stage load-course-data
           --label "Load course data into Supabase"
           -- python load_to_postgres.py
+
+      - name: Publish Course Explorer summary
+        if: ${{ always() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          printf '## Course Explorer weekly update\n\n**Job status:** %s\n' "$JOB_STATUS" >> "$GITHUB_STEP_SUMMARY"
+          for section in course-term course-load course-filter course-audit course-scrape; do
+            report="$PIPELINE_SUMMARY_DIR/$section.md"
+            if [[ -f "$report" ]]; then
+              cat "$report" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
 
       - name: Complete Sentry monitor
         if: ${{ always() }}

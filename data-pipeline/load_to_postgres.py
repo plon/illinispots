@@ -5,6 +5,7 @@ from typing import List, Dict, Set
 from datetime import datetime
 import os
 from dotenv import load_dotenv, find_dotenv
+from job_summary import markdown_table, write_summary
 from sentry_monitor import emit_gauges
 
 load_dotenv(find_dotenv(".env.local"))
@@ -401,9 +402,23 @@ def main():
             "\nAll data has been successfully processed and relevant tables verified!"
         )
 
+        load_report = "\n### Supabase load verified\n\n" + markdown_table(
+            ("Metric", "Count"),
+            (
+                ("Buildings upserted", len(building_ids)),
+                ("Rooms upserted", len(room_ids)),
+                ("Class schedules inserted", len(schedule_ids)),
+                ("Academic terms inserted", len(academic_terms_ids)),
+            ),
+        )
         print("\nRefreshing room availability cache...")
-        supabase.rpc("refresh_room_availability_cache", {}).execute()
+        try:
+            supabase.rpc("refresh_room_availability_cache", {}).execute()
+        except Exception:
+            write_summary("course-load", load_report + "\nAvailability cache refresh failed.\n")
+            raise
         print("Room availability cache refreshed successfully")
+        write_summary("course-load", load_report + "\nAvailability cache refreshed.\n")
 
         emit_gauges(
             {

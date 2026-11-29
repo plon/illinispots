@@ -30,6 +30,7 @@ jobs:
       APP_ENV: production
       PYTHONPATH: .
       PYTHONUNBUFFERED: "1"
+      PIPELINE_SUMMARY_DIR: ${{ github.workspace }}/.pipeline-summary
 
     steps:
       - name: Check out repository
@@ -66,11 +67,24 @@ jobs:
           shell: bash
           command: >-
             cd data-pipeline &&
+            rm -f "$PIPELINE_SUMMARY_DIR/tableau.md" &&
             python sentry_monitor.py run-stage
             --monitor-slug tableau-daily-events
             --stage update-daily-events
             --label "Update Tableau daily events"
             -- python cron/tableau_dailyevents_scraper.py
+
+      - name: Publish Tableau summary
+        if: ${{ always() }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          report="$PIPELINE_SUMMARY_DIR/tableau.md"
+          if [[ -f "$report" ]]; then
+            cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '## Tableau daily events\n\n**Job status:** %s. No attempt report was produced.\n' "$JOB_STATUS" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Complete Sentry monitor
         if: ${{ always() }}

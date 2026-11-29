@@ -1,11 +1,15 @@
 import os
 import random
 import time
+from collections import Counter
+from datetime import datetime
 from io import StringIO
+from zoneinfo import ZoneInfo
 from dotenv import load_dotenv, find_dotenv
 from supabase.client import create_client
 import pandas as pd
 from curl_cffi import requests
+from job_summary import markdown_table, write_summary
 from utils.buildingnames import alias_map
 from sentry_monitor import emit_gauges
 
@@ -17,37 +21,59 @@ TABLEAU_RETRY_BACKOFF_SECONDS = 5
 TABLEAU_RETRY_MAX_BACKOFF_SECONDS = 240
 
 
-def write_github_summary(
-    tableau_rows,
-    valid_rows,
-    inserted_events,
-    invalid_timestamp_events,
-    unloadable_events,
-    skipped_events,
-) -> None:
-    summary_path = os.getenv("GITHUB_STEP_SUMMARY")
-    if not summary_path:
+def record_skip(skips, row, reason):
+    building = row["building_name"]
+    source = row.get("source_building", building)
+    room = row["room_number"]
+    building_label = "—" if pd.isna(building) else str(building)
+    source_label = "—" if pd.isna(source) else str(source)
+    location = (
+        building_label,
+        source_label if source_label != building_label else "—",
+        "—" if pd.isna(room) else str(room),
+    )
+    skips[(*location, reason)] += 1
+
+
+def timestamp_issue(start_time, end_time):
+    if pd.isna(start_time) and pd.isna(end_time):
+        return "Invalid start and end timestamps"
+    if pd.isna(start_time):
+        return "Invalid start timestamp"
+    return "Invalid end timestamp"
+
+
+def write_github_summary(events, load_counts, load_skips, status) -> None:
+    run_date = datetime.now(ZoneInfo("America/Chicago")).date().isoformat()
+    markdown = f"\n## Tableau daily events\n\n**Run date (Central):** {run_date}\n\n{status}\n"
+    if events is None:
+        write_summary("tableau", markdown)
         return
 
-    with open(summary_path, "a") as summary:
-        summary.write("\n## Tableau daily events\n\n")
-        if skipped_events == 0:
-            summary.write(
-                f"✅ Loaded {inserted_events} daily event(s) "
-                f"from {tableau_rows} Tableau row(s).\n\n"
-            )
-        else:
-            summary.write(
-                f"⚠️ Loaded {inserted_events} daily event(s); "
-                f"skipped {skipped_events} of {tableau_rows} Tableau row(s).\n\n"
-            )
-        summary.write("| Metric | Count |\n| --- | --- |\n")
-        summary.write(f"| Tableau source rows | {tableau_rows} |\n")
-        summary.write(f"| Valid timestamp rows | {valid_rows} |\n")
-        summary.write(f"| Inserted daily events | {inserted_events} |\n")
-        summary.write(f"| Invalid timestamps | {invalid_timestamp_events} |\n")
-        summary.write(f"| Unloadable events | {unloadable_events} |\n")
-        summary.write(f"| Total skipped | {skipped_events} |\n")
+    skipped = events.attrs.get("timestamp_skips", Counter()) + load_skips
+    markdown += "\n" + markdown_table(
+        ("Metric", "Count"),
+        (
+            ("Tableau source rows", events.attrs.get("tableau_rows", len(events))),
+            ("Valid timestamp rows", len(events)),
+            ("Inserted daily events", load_counts["inserted_events"] if load_counts else "—"),
+            ("Invalid timestamps", events.attrs.get("invalid_timestamp_events", 0)),
+            ("Rejected during load validation", sum(load_skips.values()) if load_counts or load_skips else "—"),
+            ("Total skipped" if load_counts else "Skips identified before failure", sum(skipped.values())),
+        ),
+    )
+    if skipped:
+        by_reason = Counter()
+        for (*_, reason), count in skipped.items():
+            by_reason[reason] += count
+        markdown += "\n### Events skipped by reason\n\n"
+        markdown += markdown_table(("Reason", "Events skipped"), by_reason.most_common())
+        markdown += "\n### Events skipped by location\n\n"
+        markdown += markdown_table(
+            ("Building", "Tableau building name if different", "Room", "Reason", "Events skipped"),
+            ((*key, count) for key, count in sorted(skipped.items(), key=lambda item: (-item[1], item[0]))),
+        )
+    write_summary("tableau", markdown)
 
 
 def get_supabase_client():
@@ -147,13 +173,6 @@ def get_events_df():
         errors='coerce'  # Convert invalid dates to NaT
     ).dt.tz_localize("America/Chicago", ambiguous='infer')
 
-    # Remove rows with invalid timestamps
-    initial_count = len(df)
-    df = df.dropna(subset=['start_time', 'end_time'])
-    dropped_count = initial_count - len(df)
-    if dropped_count > 0:
-        print(f"Dropped {dropped_count} rows with invalid timestamps")
-
     df = df.drop(columns=["StartDate", "StartTime"])
 
     df = df.rename(
@@ -167,20 +186,35 @@ def get_events_df():
     )
 
     # Normalize building names using alias map
-    df["building_name"] = df["building_name"].map(lambda name: alias_map.get(str(name), str(name)))
+    df["source_building"] = df["building_name"]
+    df["building_name"] = df["building_name"].map(
+        lambda name: alias_map.get(str(name), str(name)), na_action="ignore"
+    )
+
+    initial_count = len(df)
+    invalid_timestamps = df["start_time"].isna() | df["end_time"].isna()
+    timestamp_skips = Counter()
+    for _, row in df.loc[invalid_timestamps].iterrows():
+        record_skip(timestamp_skips, row, timestamp_issue(row["start_time"], row["end_time"]))
+    df = df.loc[~invalid_timestamps].copy()
+    dropped_count = initial_count - len(df)
+    if dropped_count:
+        print(f"Dropped {dropped_count} rows with invalid timestamps")
     df.attrs["tableau_rows"] = initial_count
     df.attrs["invalid_timestamp_events"] = dropped_count
+    df.attrs["timestamp_skips"] = timestamp_skips
 
     print("Finished processing data")
 
     return df
 
 
-def load_to_postgres(df):
+def load_to_postgres(df, load_skips=None):
     """Loads the events data into a PostgreSQL database.
 
     Args:
         df (DataFrame): Pandas DataFrame containing events data.
+        load_skips (Counter): Optional counts by building, room and rejection reason.
 
     Returns:
         dict | bool: Inserted and unloadable event counts, or False when the
@@ -194,17 +228,10 @@ def load_to_postgres(df):
     valid_rooms = {(room['building_name'], room['room_number']) for room in result.data}
 
     events_to_insert = []
-    invalid_events = []
+    if load_skips is None:
+        load_skips = Counter()
 
-    # Clear existing events
-    try:
-        supabase.table('daily_events').delete().gte('id', 0).execute()
-        print("Cleared existing events")
-    except Exception as e:
-        print(f"Error clearing existing events: {str(e)}")
-        raise
-
-    for index, row in df.iterrows():
+    for _, row in df.iterrows():
         building_name = row['building_name']
         room_number = row['room_number']
         event_name = row['event_name']
@@ -214,45 +241,30 @@ def load_to_postgres(df):
         
         # Check for missing or invalid data
         if pd.isna(start_time) or pd.isna(end_time):
-            invalid_events.append({
-                'building_name': building_name,
-                'room_number': room_number,
-                'event_name': event_name,
-                'reason': 'Invalid timestamp'
-            })
+            record_skip(load_skips, row, timestamp_issue(start_time, end_time))
             continue
-            
-        if pd.isna(building_name) or pd.isna(room_number) or pd.isna(event_name):
-            invalid_events.append({
-                'building_name': str(building_name),
-                'room_number': str(room_number),
-                'event_name': str(event_name),
-                'reason': 'Missing required fields'
-            })
+
+        missing_fields = [
+            label for label, value in (
+                ("building", building_name), ("room number", room_number), ("event name", event_name)
+            ) if pd.isna(value)
+        ]
+        if missing_fields:
+            record_skip(load_skips, row, f"Missing {', '.join(missing_fields)}")
             continue
         
         # Check if room exists in database
         if (building_name, room_number) not in valid_rooms:
             print(f"Skipping room not in database: {building_name} - {room_number}")
-            invalid_events.append({
-                'building_name': building_name,
-                'room_number': room_number,
-                'event_name': event_name,
-                'reason': 'Room not in database'
-            })
+            record_skip(load_skips, row, "Building and room pair missing from Supabase")
             continue
         
         # Convert pandas timestamps to ISO format strings for Supabase
         try:
             start_time_str = start_time.isoformat()
             end_time_str = end_time.isoformat()
-        except (ValueError, AttributeError) as e:
-            invalid_events.append({
-                'building_name': building_name,
-                'room_number': room_number,
-                'event_name': event_name,
-                'reason': f'Timestamp conversion error: {e}'
-            })
+        except (ValueError, AttributeError):
+            record_skip(load_skips, row, "Timestamp conversion error")
             continue
         
         events_to_insert.append({
@@ -264,8 +276,16 @@ def load_to_postgres(df):
             'occupant': str(occupant) if pd.notna(occupant) else ''
         })
 
-    if invalid_events:
-        print(f"Skipped {len(invalid_events)} invalid events")
+    unloadable_events = sum(load_skips.values())
+    if unloadable_events:
+        print(f"Skipped {unloadable_events} invalid events")
+
+    try:
+        supabase.table('daily_events').delete().gte('id', 0).execute()
+        print("Cleared existing events")
+    except Exception as e:
+        print(f"Error clearing existing events: {str(e)}")
+        raise
 
     # Insert events in batches
     if events_to_insert:
@@ -274,7 +294,7 @@ def load_to_postgres(df):
             print(f"Successfully inserted {len(events_to_insert)} events")
             return {
                 "inserted_events": len(events_to_insert),
-                "unloadable_events": len(invalid_events),
+                "unloadable_events": unloadable_events,
             }
         except Exception as e:
             print(f"Error inserting events: {str(e)}")
@@ -283,37 +303,32 @@ def load_to_postgres(df):
         print("No valid events to insert; cleared snapshot remains empty")
         return {
             "inserted_events": 0,
-            "unloadable_events": len(invalid_events),
+            "unloadable_events": unloadable_events,
         }
 
 def main():
-    """Main function to scrape daily events and load them to PostgreSQL.
-
-    Returns:
-        str: Confirmation message.
-    """
-
-    print("Step 1: Process data from Tableau dashboard")
-    
-    events = get_events_df()
-    print("Finished Step 1")
-    
-
-    print("Step 2: Load data to PostgreSQL")
-    load_counts = load_to_postgres(events)
-    if load_counts is False:
-        raise RuntimeError("Failed Step 2: Error inserting events")
-
-    print("Finished Step 2")
-    
-    print("Step 3: Refresh Room Availability Cache")
+    events = None
+    load_counts = None
+    load_skips = Counter()
+    status = "**Failed stage:** Fetch and parse Tableau snapshot."
     try:
+        print("Step 1: Process data from Tableau dashboard")
+        events = get_events_df()
+
+        status = "**Failed stage:** Load daily events into Supabase."
+        print("Step 2: Load data to PostgreSQL")
+        load_counts = load_to_postgres(events, load_skips)
+        if load_counts is False:
+            raise RuntimeError("Failed Step 2: Error inserting events")
+
+        status = "**Supabase load complete. Failed stage:** Refresh room availability cache."
+        print("Step 3: Refresh Room Availability Cache")
         supabase = get_supabase_client()
         supabase.rpc('refresh_room_availability_cache', {}).execute()
         print("Finished Step 3: Cache refreshed")
-    except Exception as e:
-        print(f"Failed Step 3: Cache refresh error: {e}")
-        raise
+        status = "**Supabase load complete. Availability cache refreshed.**"
+    finally:
+        write_github_summary(events, load_counts, load_skips, status)
 
     invalid_timestamp_events = events.attrs.get("invalid_timestamp_events", 0)
     unloadable_events = load_counts["unloadable_events"]
@@ -321,14 +336,6 @@ def main():
     valid_rows = len(events)
     inserted_events = load_counts["inserted_events"]
     skipped_events = invalid_timestamp_events + unloadable_events
-    write_github_summary(
-        tableau_rows,
-        valid_rows,
-        inserted_events,
-        invalid_timestamp_events,
-        unloadable_events,
-        skipped_events,
-    )
     emit_gauges(
         {
             "pipeline.data.tableau_rows": tableau_rows,
