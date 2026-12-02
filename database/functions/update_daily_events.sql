@@ -1,14 +1,20 @@
-CREATE OR REPLACE FUNCTION update_daily_events(events_data JSONB)
+CREATE OR REPLACE FUNCTION public.update_daily_events(events_data JSONB)
 RETURNS TEXT AS $$
 DECLARE
     inserted_count INTEGER;
 BEGIN
-    DELETE FROM daily_events;
+    IF jsonb_typeof(events_data) IS DISTINCT FROM 'array' THEN
+        RAISE EXCEPTION 'events_data must be a JSON array';
+    END IF;
 
-    inserted_count := COALESCE(jsonb_array_length(events_data), 0);
+    -- Serialize replacements so each delete sees the previous committed snapshot.
+    LOCK TABLE public.daily_events IN SHARE ROW EXCLUSIVE MODE;
+    DELETE FROM public.daily_events;
+
+    inserted_count := jsonb_array_length(events_data);
 
     IF inserted_count > 0 THEN
-        INSERT INTO daily_events (
+        INSERT INTO public.daily_events (
             building_name,
             room_number,
             event_name,
