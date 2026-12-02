@@ -1,0 +1,10 @@
+{
+  "name": "illinispots-tableau-scheduler",
+  "main": "index.js",
+  "compatibility_date": "2026-12-02",
+  "workers_dev": false,
+  "preview_urls": false,
+  "triggers": {
+    "crons": ["0 9,10 * * *"]
+  }
+}
