@@ -26,7 +26,7 @@ export default {
           "User-Agent": "illinispots-tableau-scheduler",
         },
         body: JSON.stringify({ ref: "main" }),
-        redirect: "error",
+        redirect: "manual",
       },
     );
 
