@@ -31,7 +31,12 @@ export default {
     );
 
     if (!response.ok) {
-      throw new Error(`GitHub workflow dispatch failed (HTTP ${response.status})`);
+      const error = await response.json().catch(() => null);
+      const detail = typeof error?.message === "string"
+        ? error.message.replaceAll(env.GITHUB_DISPATCH_TOKEN, "[redacted]").slice(0, 500)
+        : "";
+      const status = `GitHub workflow dispatch failed (HTTP ${response.status})`;
+      throw new Error(detail ? `${status}: ${detail}` : status);
     }
 
     console.log("GitHub accepted the Tableau workflow dispatch");
