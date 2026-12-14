@@ -76,8 +76,10 @@ def scrape_subjects(html_content) -> List[Subject]:
 def resolve_active_schedule(
     calendar_path: Optional[Path] = None,
     current_date: Optional[date] = None,
+    *,
+    include_winter: bool = False,
 ) -> tuple[int, str]:
-    """Resolve the active UIUC term from the local academic calendar."""
+    """Resolve the active or next classroom term from the local academic calendar."""
     if calendar_path is None:
         calendar_path = Path(__file__).parent / "data" / "academic_calendar.json"
     if current_date is None:
@@ -89,7 +91,8 @@ def resolve_active_schedule(
     term_ranges = {}
     for entry in calendar_entries:
         term = entry["term"].lower()
-        if term not in VALID_TERMS:
+        # Winter Session is online-only and has no classroom schedules.
+        if term not in VALID_TERMS or (term == "winter" and not include_winter):
             continue
 
         key = (entry["academic_year"], term)
@@ -619,7 +622,10 @@ def scrape_all_data(year: Optional[int] = None,
         # Exhausted attempts
         raise last_exc if last_exc else RuntimeError("Unknown error during request")
 
-    active_year, active_term = resolve_active_schedule()
+    if term is None:
+        active_year, active_term = resolve_active_schedule()
+    else:
+        active_year, active_term = resolve_active_schedule(include_winter=True)
 
     if year is None:
         year = active_year
