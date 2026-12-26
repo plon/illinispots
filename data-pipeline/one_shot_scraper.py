@@ -13,8 +13,15 @@ from typing import List, Optional
 from zoneinfo import ZoneInfo
 
 from job_summary import markdown_table, write_summary
+from sentry_monitor import write_github_output
 
 VALID_TERMS = {'spring', 'summer', 'fall', 'winter'}
+EXPECTED_NON_IN_PERSON_SKIPS = {
+    "Arranged meeting",
+    "Location pending",
+    "Missing location or meeting days",
+    "Arranged room",
+}
 
 # Global flag for graceful shutdown
 _shutdown_requested = False
@@ -108,17 +115,18 @@ def resolve_active_schedule(
         if start_date <= current_date <= end_date
     ]
     if active_terms:
-        start_date, _, term = max(active_terms, key=lambda item: item[0])
-        return start_date.year, term
+        _, end_date, term = max(active_terms, key=lambda item: item[0])
+        # Course Explorer indexes winter terms by ending year (Dec 2026–Jan 2027 is 2027/winter).
+        return end_date.year, term
 
     upcoming_terms = [
-        (start_date, term)
-        for (_, term), (start_date, _) in term_ranges.items()
+        (start_date, end_date, term)
+        for (_, term), (start_date, end_date) in term_ranges.items()
         if start_date > current_date
     ]
     if upcoming_terms:
-        start_date, term = min(upcoming_terms, key=lambda item: item[0])
-        return start_date.year, term
+        _, end_date, term = min(upcoming_terms, key=lambda item: item[0])
+        return end_date.year, term
 
     raise ValueError(f"No active or upcoming term found for {current_date}")
 
@@ -789,11 +797,34 @@ def scrape_all_data(year: Optional[int] = None,
         for course in subject.courses
     )
     if parsed_section_count == 0:
+        is_expected_empty_winter = (
+            term == "winter"
+            and not _shutdown_requested
+            and total_subjects > 0
+            and len(completed_subjects) >= total_subjects
+            and bool(skipped_meetings)
+            and all(
+                reason in EXPECTED_NON_IN_PERSON_SKIPS
+                for reason, _, _ in skipped_meetings
+            )
+        )
+        if is_expected_empty_winter:
+            clear_progress(year, term)
+            write_summary(
+                "course-load",
+                f"\n### Supabase load skipped\n\nNo in-person sections found for {term.title()} {year}; existing database schedules were left unchanged.\n",
+            )
+            write_github_output("has_sections", "false")
+            print(
+                f"No in-person sections found for {term} {year}; skipping downstream load."
+            )
+            return []
         raise RuntimeError(
             "Course Explorer scrape produced no sections; refusing to replace data"
         )
 
     save_subject_data(subjects, year=year, term=term)
+    write_github_output("has_sections", "true")
     
     # Clear progress file on successful completion
     if len(completed_subjects) >= total_subjects:
