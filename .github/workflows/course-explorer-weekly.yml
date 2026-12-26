@@ -72,6 +72,7 @@ jobs:
           --max-runtime 180
 
       - name: Scrape Course Explorer
+        id: scrape
         env:
           COURSE_YEAR: ${{ inputs.year }}
           COURSE_TERM: ${{ inputs.term }}
@@ -99,6 +100,7 @@ jobs:
             -- python one_shot_scraper.py "${args[@]}"
 
       - name: Transform subjects into buildings
+        if: ${{ steps.scrape.outputs.has_sections == 'true' }}
         run: >-
           python sentry_monitor.py run-stage
           --monitor-slug course-explorer-weekly
@@ -107,6 +109,7 @@ jobs:
           -- python subject_to_buildings.py
 
       - name: Filter buildings
+        if: ${{ steps.scrape.outputs.has_sections == 'true' }}
         run: >-
           python sentry_monitor.py run-stage
           --monitor-slug course-explorer-weekly
@@ -115,6 +118,7 @@ jobs:
           -- python filter_buildings.py
 
       - name: Add building hours
+        if: ${{ steps.scrape.outputs.has_sections == 'true' }}
         run: >-
           python sentry_monitor.py run-stage
           --monitor-slug course-explorer-weekly
@@ -123,6 +127,7 @@ jobs:
           -- python add_building_hours.py
 
       - name: Add building coordinates
+        if: ${{ steps.scrape.outputs.has_sections == 'true' }}
         run: >-
           python sentry_monitor.py run-stage
           --monitor-slug course-explorer-weekly
@@ -131,6 +136,7 @@ jobs:
           -- python add_building_coordinates.py
 
       - name: Audit building metadata
+        if: ${{ steps.scrape.outputs.has_sections == 'true' }}
         run: >-
           python sentry_monitor.py run-stage
           --monitor-slug course-explorer-weekly
@@ -139,6 +145,7 @@ jobs:
           -- python audit_building_metadata.py
 
       - name: Load course data into Supabase
+        if: ${{ steps.scrape.outputs.has_sections == 'true' }}
         run: >-
           python sentry_monitor.py run-stage
           --monitor-slug course-explorer-weekly
