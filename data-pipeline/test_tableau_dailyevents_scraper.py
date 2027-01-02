@@ -1,7 +1,7 @@
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pandas as pd
 
@@ -17,6 +17,7 @@ class TableauDailyEventsTest(unittest.TestCase):
         )
         supabase = Mock()
         supabase.table.return_value.select.return_value.execute.return_value.data = []
+        supabase.rpc.return_value.execute.return_value.data = "SUCCESS:0"
         with (
             patch.object(scraper.requests, "get", side_effect=[response, response]) as get,
             patch.object(scraper.time, "sleep"),
@@ -27,9 +28,11 @@ class TableauDailyEventsTest(unittest.TestCase):
             scraper.main()
 
         self.assertEqual(get.call_count, 2)
-        supabase.table.return_value.delete.return_value.gte.return_value.execute.assert_called_once()
-        supabase.table.return_value.insert.assert_not_called()
-        supabase.rpc.assert_called_once_with("refresh_room_availability_cache", {})
+        supabase.table.assert_called_once_with("rooms")
+        self.assertEqual(supabase.rpc.call_args_list, [
+            call("update_daily_events", {"events_data": []}),
+            call("refresh_room_availability_cache", {}),
+        ])
         summary.assert_called_once()
         self.assertIn("| Inserted daily events | 0 |", summary.call_args.args[1])
         self.assertIn("| Total skipped | 0 |", summary.call_args.args[1])
@@ -51,7 +54,9 @@ class TableauDailyEventsTest(unittest.TestCase):
         )
         for failure, expected_status, inserted in (
             (None, "Availability cache refreshed", "1"),
-            ("load", "Failed stage:** Load daily events into Supabase", "—"),
+            ("rpc error", "Failed stage:** Load daily events into Supabase", "—"),
+            ("wrong count", "Failed stage:** Load daily events into Supabase", "—"),
+            ("request error", "Failed stage:** Load daily events into Supabase", "—"),
             ("cache", "Failed stage:** Refresh room availability cache", "1"),
         ):
             with self.subTest(failure=failure), TemporaryDirectory() as directory:
@@ -60,10 +65,21 @@ class TableauDailyEventsTest(unittest.TestCase):
                 table.select.return_value.execute.return_value.data = [
                     {"building_name": "Armory", "room_number": "A101"}
                 ]
-                if failure == "load":
-                    table.insert.return_value.execute.side_effect = RuntimeError("insert failed")
+                replace = Mock()
+                refresh = Mock()
+                supabase.rpc.side_effect = lambda name, params: {
+                    "update_daily_events": replace,
+                    "refresh_room_availability_cache": refresh,
+                }[name]
+                replace.execute.return_value.data = "SUCCESS:1"
+                if failure == "rpc error":
+                    replace.execute.return_value.data = "ERROR:insert failed"
+                if failure == "wrong count":
+                    replace.execute.return_value.data = "SUCCESS:0"
+                if failure == "request error":
+                    replace.execute.side_effect = RuntimeError("request failed")
                 if failure == "cache":
-                    supabase.rpc.return_value.execute.side_effect = RuntimeError("cache failed")
+                    refresh.execute.side_effect = RuntimeError("cache failed")
                 with (
                     patch.dict("os.environ", {"PIPELINE_SUMMARY_DIR": directory}),
                     patch.object(scraper.requests, "get", return_value=response),
@@ -76,6 +92,18 @@ class TableauDailyEventsTest(unittest.TestCase):
                     else:
                         scraper.main()
 
+                supabase.table.assert_called_once_with("rooms")
+                expected_calls = [call("update_daily_events", {"events_data": [{
+                    "building_name": "Armory",
+                    "room_number": "A101",
+                    "event_name": "Meeting",
+                    "start_time": "2026-11-26T13:00:00-06:00",
+                    "end_time": "2026-11-26T14:00:00-06:00",
+                    "occupant": "",
+                }]})]
+                if failure in (None, "cache"):
+                    expected_calls.append(call("refresh_room_availability_cache", {}))
+                self.assertEqual(supabase.rpc.call_args_list, expected_calls)
                 summary = (Path(directory) / "tableau.md").read_text()
                 self.assertIn(expected_status, summary)
                 self.assertIn(f"| Inserted daily events | {inserted} |", summary)
