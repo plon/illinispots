@@ -226,13 +226,6 @@ def scrape_sections(
 ) -> List[Section]:
     """Scrape meeting details from Course Explorer's section table."""
     soup = BeautifulSoup(html_content, "html.parser")
-    table = soup.select_one("#schedule-course-table")
-    if table is None:
-        return []
-
-    table_body = table.find("tbody")
-    if table_body is None:
-        return []
 
     unique_sections_keys = set()
     sections = []
@@ -242,7 +235,13 @@ def scrape_sections(
         if skipped is not None:
             skipped[(reason, course if detail else "", location)] += 1
 
-    for row in table_body.find_all("tr", recursive=False):
+    table_body = soup.select_one("#schedule-course-table tbody")
+    rows = table_body.find_all("tr", recursive=False) if table_body else []
+    if not rows:
+        record_skip("Missing or empty section table", detail=True)
+        return []
+
+    for row in rows:
         cells = row.find_all("td", recursive=False)
         if len(cells) < 11:
             record_skip("Incomplete section row", detail=True)
@@ -790,6 +789,7 @@ def scrape_all_data(year: Optional[int] = None,
     finally:
         write_scrape_summary(skipped_meetings, subjects_from_checkpoint)
 
+    all_subjects_completed = all(subject.code in completed_subjects for subject in subjects)
     subjects = [subject for subject in final_subjects if len(subject.courses) > 0]
     parsed_section_count = sum(
         len(course.sections)
@@ -801,7 +801,7 @@ def scrape_all_data(year: Optional[int] = None,
             term == "winter"
             and not _shutdown_requested
             and total_subjects > 0
-            and len(completed_subjects) >= total_subjects
+            and all_subjects_completed
             and bool(skipped_meetings)
             and all(
                 reason in EXPECTED_NON_IN_PERSON_SKIPS
@@ -827,7 +827,7 @@ def scrape_all_data(year: Optional[int] = None,
     write_github_output("has_sections", "true")
     
     # Clear progress file on successful completion
-    if len(completed_subjects) >= total_subjects:
+    if all_subjects_completed:
         clear_progress(year, term)
         print("Scrape complete, progress file cleared.")
 

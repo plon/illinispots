@@ -187,3 +187,46 @@ class CourseExplorerSummaryTest(unittest.TestCase):
                     ):
                         scraper.scrape_all_data(skip_errors=False, proxy_retries=1, fresh=True)
                     save_subject_data.assert_not_called()
+
+    def test_empty_winter_requires_complete_tables_and_current_subjects(self):
+        subject = "<tr><td>ADV</td><td>Advertising</td></tr>"
+        course = "<tr><td>ADV 150</td><td>Intro</td></tr>"
+        arranged = (
+            '<table id="schedule-course-table"><tbody><tr>' + "<td></td>" * 6
+            + "<td>ARRANGED</td><td>n.a.</td><td>n.a.</td><td></td>"
+            + "<td><dl><dt>Date Range</dt><dd>12/21/2026 - 01/15/2027</dd></dl></td>"
+            + "</tr></tbody></table>"
+        )
+        second_course = "<tr><td>ADV 151</td><td>Topics</td></tr>"
+        for page in (
+            "<html>Unavailable</html>",
+            '<table id="schedule-course-table"></table>',
+            '<table id="schedule-course-table"><tbody></tbody></table>',
+        ):
+            with self.subTest(page=page):
+                self.assert_incomplete_winter([
+                    Mock(text=subject), Mock(text=course + second_course),
+                    Mock(text=arranged), Mock(text=page),
+                ])
+
+        with self.subTest(checkpoint="stale subject"):
+            self.assert_incomplete_winter([
+                Mock(text=subject + "<tr><td>CS</td><td>Computer Science</td></tr>"),
+                Mock(text=course), Mock(text=arranged), RuntimeError("CS unavailable"),
+            ], completed={"OLD": {"courses": []}})
+
+    def assert_incomplete_winter(self, responses, completed=None):
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"PIPELINE_SUMMARY_DIR": directory}),
+            patch.object(scraper, "resolve_active_schedule", return_value=(2027, "winter")),
+            patch.object(scraper, "load_progress", return_value={"completed_subjects": completed or {}}),
+            patch.object(scraper, "save_progress"),
+            patch.object(scraper, "clear_progress") as clear_progress,
+            patch.object(scraper, "write_github_output") as output,
+            patch.object(scraper.requests, "get", side_effect=responses),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Course Explorer scrape produced no sections"):
+                scraper.scrape_all_data(skip_errors=completed is not None, proxy_retries=1)
+            clear_progress.assert_not_called()
+            output.assert_not_called()
