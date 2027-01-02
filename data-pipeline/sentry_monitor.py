@@ -28,7 +28,14 @@ def initialize_sentry() -> Any | None:
             dsn=dsn,
             environment=os.getenv("APP_ENV", "production"),
             release=os.getenv("GITHUB_SHA"),
-            send_default_pii=False,
+            data_collection={
+                "user_info": False,
+                "cookies": {"mode": "off"},
+                "http_headers": {"request": {"mode": "off"}},
+                "http_bodies": [],
+                "url_query_params": {"mode": "off"},
+                "stack_frame_variables": False,
+            },
         )
     except Exception as error:
         print(f"Unable to initialize Sentry; skipping reporting: {error}")
