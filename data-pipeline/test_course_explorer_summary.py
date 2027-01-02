@@ -1,6 +1,7 @@
 import json
 import unittest
 from collections import Counter
+from datetime import date
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
@@ -102,3 +103,130 @@ class CourseExplorerSummaryTest(unittest.TestCase):
 
         self.assertIn("Counts cover only subjects scraped in this invocation.", summary)
         self.assertIn("| CHEM 101 | 102 Test Hall | Invalid meeting time | 1 |", summary)
+
+    def test_resolve_active_schedule_uses_end_year_for_winter(self):
+        for current, expected in (
+            (date(2026, 12, 5), (2026, "fall")),
+            (date(2026, 12, 13), (2027, "winter")),
+            (date(2026, 12, 26), (2027, "winter")),
+            (date(2027, 1, 5), (2027, "winter")),
+            (date(2027, 1, 17), (2027, "spring")),
+        ):
+            with self.subTest(current=current):
+                self.assertEqual(
+                    scraper.resolve_active_schedule(current_date=current),
+                    expected,
+                )
+
+    def test_empty_winter_scrape_skips_load_when_all_rows_are_non_in_person(self):
+        response = Mock(text="fixture")
+
+        def parse_arranged(html, *, course, skipped):
+            skipped[("Arranged meeting", "", "")] += 1
+            return []
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            github_output = root / "github_output"
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "PIPELINE_SUMMARY_DIR": directory,
+                        "GITHUB_OUTPUT": str(github_output),
+                    },
+                ),
+                patch.object(scraper, "resolve_active_schedule", return_value=(2027, "winter")),
+                patch.object(scraper, "clear_progress") as clear_progress,
+                patch.object(scraper, "save_progress"),
+                patch.object(scraper, "save_subject_data") as save_subject_data,
+                patch.object(scraper, "scrape_subjects", return_value=[scraper.Subject("ADV", "Advertising")]),
+                patch.object(scraper, "scrape_courses", return_value=[scraper.Course("ADV 150", "Intro")]),
+                patch.object(scraper, "scrape_sections", side_effect=parse_arranged),
+                patch.object(scraper.requests, "get", return_value=response),
+            ):
+                result = scraper.scrape_all_data(skip_errors=False, proxy_retries=1, fresh=True)
+
+            self.assertEqual(result, [])
+            save_subject_data.assert_not_called()
+            self.assertEqual(clear_progress.call_count, 2)
+            self.assertEqual(github_output.read_text(), "has_sections=false\n")
+            self.assertIn(
+                "No in-person sections found for Winter 2027; existing database schedules were left unchanged.",
+                (root / "course-load.md").read_text(),
+            )
+
+    def test_empty_scrape_still_fails_on_structural_skips_or_non_winter_terms(self):
+        response = Mock(text="fixture")
+        cases = (
+            ("winter", ("Incomplete section row", "ADV 150", "")),
+            ("winter", None),
+            ("fall", ("Arranged meeting", "", "")),
+        )
+        for term, skip_key in cases:
+            with self.subTest(term=term, skip_key=skip_key), TemporaryDirectory() as directory:
+                def parse_case(html, *, course, skipped, _key=skip_key):
+                    if _key is not None:
+                        skipped[_key] += 1
+                    return []
+
+                with (
+                    patch.dict("os.environ", {"PIPELINE_SUMMARY_DIR": directory}),
+                    patch.object(scraper, "resolve_active_schedule", return_value=(2027, term)),
+                    patch.object(scraper, "clear_progress"),
+                    patch.object(scraper, "save_progress"),
+                    patch.object(scraper, "save_subject_data") as save_subject_data,
+                    patch.object(scraper, "scrape_subjects", return_value=[scraper.Subject("ADV", "Advertising")]),
+                    patch.object(scraper, "scrape_courses", return_value=[scraper.Course("ADV 150", "Intro")]),
+                    patch.object(scraper, "scrape_sections", side_effect=parse_case),
+                    patch.object(scraper.requests, "get", return_value=response),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "Course Explorer scrape produced no sections",
+                    ):
+                        scraper.scrape_all_data(skip_errors=False, proxy_retries=1, fresh=True)
+                    save_subject_data.assert_not_called()
+
+    def test_empty_winter_requires_complete_tables_and_current_subjects(self):
+        subject = "<tr><td>ADV</td><td>Advertising</td></tr>"
+        course = "<tr><td>ADV 150</td><td>Intro</td></tr>"
+        arranged = (
+            '<table id="schedule-course-table"><tbody><tr>' + "<td></td>" * 6
+            + "<td>ARRANGED</td><td>n.a.</td><td>n.a.</td><td></td>"
+            + "<td><dl><dt>Date Range</dt><dd>12/21/2026 - 01/15/2027</dd></dl></td>"
+            + "</tr></tbody></table>"
+        )
+        second_course = "<tr><td>ADV 151</td><td>Topics</td></tr>"
+        for page in (
+            "<html>Unavailable</html>",
+            '<table id="schedule-course-table"></table>',
+            '<table id="schedule-course-table"><tbody></tbody></table>',
+        ):
+            with self.subTest(page=page):
+                self.assert_incomplete_winter([
+                    Mock(text=subject), Mock(text=course + second_course),
+                    Mock(text=arranged), Mock(text=page),
+                ])
+
+        with self.subTest(checkpoint="stale subject"):
+            self.assert_incomplete_winter([
+                Mock(text=subject + "<tr><td>CS</td><td>Computer Science</td></tr>"),
+                Mock(text=course), Mock(text=arranged), RuntimeError("CS unavailable"),
+            ], completed={"OLD": {"courses": []}})
+
+    def assert_incomplete_winter(self, responses, completed=None):
+        with (
+            TemporaryDirectory() as directory,
+            patch.dict("os.environ", {"PIPELINE_SUMMARY_DIR": directory}),
+            patch.object(scraper, "resolve_active_schedule", return_value=(2027, "winter")),
+            patch.object(scraper, "load_progress", return_value={"completed_subjects": completed or {}}),
+            patch.object(scraper, "save_progress"),
+            patch.object(scraper, "clear_progress") as clear_progress,
+            patch.object(scraper, "write_github_output") as output,
+            patch.object(scraper.requests, "get", side_effect=responses),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Course Explorer scrape produced no sections"):
+                scraper.scrape_all_data(skip_errors=completed is not None, proxy_retries=1)
+            clear_progress.assert_not_called()
+            output.assert_not_called()
